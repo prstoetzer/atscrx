@@ -1,0 +1,205 @@
+cmake_minimum_required(VERSION 3.16)
+project(atscrx VERSION 0.5.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(ATSCRX_NATIVE "Tune for the build machine's CPU" ON)
+option(ATSCRX_WITH_AIRSPY "Build Airspy support (needs libairspy)" ON)
+option(ATSCRX_AC4 "Build the AC-4 audio decoder (Librempeg's, in third_party/ac4)" ON)
+
+add_compile_definitions(ATSCRX_VERSION="${PROJECT_VERSION}")
+
+include(CheckCXXCompilerFlag)
+set(ATSCRX_FLAGS -O3 -ffast-math -fno-finite-math-only -fno-math-errno)
+if(ATSCRX_NATIVE)
+  check_cxx_compiler_flag(-mcpu=native HAVE_MCPU_NATIVE)
+  check_cxx_compiler_flag(-march=native HAVE_MARCH_NATIVE)
+  if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" AND HAVE_MCPU_NATIVE)
+    list(APPEND ATSCRX_FLAGS -mcpu=native)
+  elseif(HAVE_MARCH_NATIVE)
+    list(APPEND ATSCRX_FLAGS -march=native)
+  endif()
+endif()
+
+find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
+
+file(GLOB CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
+list(REMOVE_ITEM CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
+
+add_library(atscrx_core STATIC ${CORE_SOURCES})
+# generated tables use flat initialisers for multi-dimensional arrays
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/atsc3_tables_gen.cpp
+                            ${CMAKE_CURRENT_SOURCE_DIR}/src/atsc3_ldpc_tables_gen.cpp
+                            PROPERTIES COMPILE_OPTIONS -Wno-missing-braces)
+target_compile_options(atscrx_core PRIVATE ${ATSCRX_FLAGS} -Wall -Wno-unused-function)
+target_include_directories(atscrx_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(atscrx_core PUBLIC Threads::Threads ZLIB::ZLIB)
+
+add_executable(atscrx src/main.cpp)
+target_compile_options(atscrx PRIVATE ${ATSCRX_FLAGS} -Wall)
+target_link_libraries(atscrx PRIVATE atscrx_core)
+
+# AC-4 audio decoder (ATSC 3.0 audio): Librempeg's ac4dec.c with a small
+# FFmpeg-compatibility layer, GPL-3.0-or-later like the rest
+if(ATSCRX_AC4)
+  set(AC4_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ac4)
+  add_library(ac4dec STATIC ${AC4_DIR}/ac4_api.c ${AC4_DIR}/ac4_compat.c)
+  # hidden: its FFmpeg-compatible functions must not interpose on the real
+  # FFmpeg that libmpv loads (they are renamed too, see compat/ac4_compat.h)
+  set_target_properties(ac4dec PROPERTIES C_STANDARD 11 C_EXTENSIONS ON C_VISIBILITY_PRESET hidden)
+  target_include_directories(ac4dec PRIVATE ${AC4_DIR}/compat PUBLIC ${AC4_DIR})
+  target_compile_options(ac4dec PRIVATE -O2 -Wno-unused-function
+                         $<$<C_COMPILER_ID:GNU>:-Wno-maybe-uninitialized>)
+  target_link_libraries(ac4dec PUBLIC Threads::Threads m)
+  add_executable(ac4dec_tool tools/ac4dec_tool.cpp)
+  set_target_properties(ac4dec_tool PROPERTIES OUTPUT_NAME ac4dec)
+  target_compile_options(ac4dec_tool PRIVATE -O2 -Wall)
+  target_link_libraries(ac4dec_tool PRIVATE atscrx_core ac4dec)
+endif()
+
+# Matroska / FLAC writer check (run tests/check_mkv_flac.sh; needs ffmpeg)
+add_executable(mkv_flac_test tests/mkv_flac_test.cpp)
+target_compile_options(mkv_flac_test PRIVATE -O2 -Wall)
+target_link_libraries(mkv_flac_test PRIVATE atscrx_core)
+
+# ATSC 3.0 test-signal transmitter and self tests
+add_executable(atsc3gen tools/atsc3gen.cpp)
+target_compile_options(atsc3gen PRIVATE ${ATSCRX_FLAGS} -Wall)
+target_link_libraries(atsc3gen PRIVATE atscrx_core)
+add_executable(a3test tests/a3_selftest.cpp)
+target_compile_options(a3test PRIVATE ${ATSCRX_FLAGS} -Wall)
+target_link_libraries(a3test PRIVATE atscrx_core)
+add_executable(a3linktest tests/a3_link_test.cpp)
+target_compile_options(a3linktest PRIVATE ${ATSCRX_FLAGS} -Wall)
+target_link_libraries(a3linktest PRIVATE atscrx_core)
+add_executable(a3mmttest tests/a3_mmt_test.cpp)
+target_compile_options(a3mmttest PRIVATE ${ATSCRX_FLAGS} -Wall)
+target_link_libraries(a3mmttest PRIVATE atscrx_core)
+
+if(APPLE)
+  find_library(ACCELERATE Accelerate)
+  if(ACCELERATE)
+    target_link_libraries(atscrx_core PUBLIC ${ACCELERATE})
+    target_compile_definitions(atscrx_core PRIVATE HAVE_ACCELERATE=1)
+  endif()
+endif()
+
+if(ATSCRX_WITH_AIRSPY)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(LIBAIRSPY QUIET libairspy)
+  endif()
+  if(LIBAIRSPY_FOUND)
+    target_include_directories(atscrx_core PRIVATE ${LIBAIRSPY_INCLUDE_DIRS})
+    # pkg-config gives .../include/libairspy; airspy.h is included as <libairspy/airspy.h>
+    foreach(d ${LIBAIRSPY_INCLUDE_DIRS})
+      get_filename_component(parent ${d} DIRECTORY)
+      target_include_directories(atscrx_core PRIVATE ${parent})
+    endforeach()
+    target_link_directories(atscrx_core PUBLIC ${LIBAIRSPY_LIBRARY_DIRS})
+    target_link_libraries(atscrx_core PUBLIC ${LIBAIRSPY_LIBRARIES})
+    target_compile_definitions(atscrx_core PRIVATE HAVE_LIBAIRSPY=1)
+    message(STATUS "libairspy: ${LIBAIRSPY_VERSION}")
+  else()
+    find_path(AIRSPY_INC libairspy/airspy.h HINTS /opt/homebrew/include /usr/local/include)
+    find_library(AIRSPY_LIB airspy HINTS /opt/homebrew/lib /usr/local/lib)
+    if(AIRSPY_INC AND AIRSPY_LIB)
+      target_include_directories(atscrx_core PRIVATE ${AIRSPY_INC})
+      target_link_libraries(atscrx_core PUBLIC ${AIRSPY_LIB})
+      target_compile_definitions(atscrx_core PRIVATE HAVE_LIBAIRSPY=1)
+      message(STATUS "libairspy: ${AIRSPY_LIB}")
+    else()
+      message(WARNING "libairspy not found: building without Airspy support (file input only). "
+                      "On macOS: brew install airspy")
+    endif()
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# ATSC TV: the television viewer (SDL2 + OpenGL + libmpv + Dear ImGui)
+option(ATSCRX_BUILD_APP "Build the ATSC TV viewer (needs SDL2 and libmpv)" ON)
+if(ATSCRX_BUILD_APP)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SDL2 QUIET sdl2)
+    pkg_check_modules(MPV QUIET mpv)
+    # Homebrew keeps some of mpv's dependencies (libarchive, ...) keg-only,
+    # outside its pkg-config directory, though mpv.pc names them: on a Mac,
+    # look in the kegs too (after the linked packages) and ask again
+    if(APPLE AND NOT (SDL2_FOUND AND MPV_FOUND))
+      set(_pcdirs "")
+      foreach(_brew /opt/homebrew /usr/local)
+        if(IS_DIRECTORY "${_brew}/opt")
+          file(GLOB _kegpc LIST_DIRECTORIES true "${_brew}/opt/*/lib/pkgconfig" "${_brew}/opt/*/share/pkgconfig")
+          list(APPEND _pcdirs "${_brew}/lib/pkgconfig" "${_brew}/share/pkgconfig" ${_kegpc})
+        endif()
+      endforeach()
+      if(_pcdirs)
+        string(JOIN ":" _pcpath ${_pcdirs})
+        if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+          set(_pcpath "$ENV{PKG_CONFIG_PATH}:${_pcpath}")
+        endif()
+        set(ENV{PKG_CONFIG_PATH} "${_pcpath}")
+        pkg_check_modules(SDL2 QUIET sdl2)
+        pkg_check_modules(MPV QUIET mpv)
+      endif()
+    endif()
+  endif()
+  find_package(OpenGL QUIET)
+  if(SDL2_FOUND AND MPV_FOUND AND OPENGL_FOUND)
+    set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+    add_library(imgui STATIC
+      ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
+      ${IMGUI_DIR}/imgui_widgets.cpp ${IMGUI_DIR}/backends/imgui_impl_sdl2.cpp
+      ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp)
+    target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends ${SDL2_INCLUDE_DIRS})
+    target_compile_options(imgui PRIVATE -O2 ${SDL2_CFLAGS_OTHER})
+    target_link_directories(imgui PUBLIC ${SDL2_LIBRARY_DIRS})
+    target_link_libraries(imgui PUBLIC ${SDL2_LIBRARIES} OpenGL::GL)
+    if(APPLE)
+      target_compile_definitions(imgui PUBLIC GL_SILENCE_DEPRECATION)
+    endif()
+
+    file(GLOB APP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/app/*.cpp)
+    if(APPLE)
+      # the icon goes into the bundle's Resources (tools/make_icon.py draws it)
+      set(APP_ICON ${CMAKE_CURRENT_SOURCE_DIR}/app/AppIcon.icns)
+      set_source_files_properties(${APP_ICON} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+      list(APPEND APP_SOURCES ${APP_ICON})
+    endif()
+    add_executable(atsctv MACOSX_BUNDLE ${APP_SOURCES})
+    target_include_directories(atsctv PRIVATE ${MPV_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/app)
+    target_compile_options(atsctv PRIVATE ${ATSCRX_FLAGS} -Wall ${MPV_CFLAGS_OTHER})
+    target_link_directories(atsctv PRIVATE ${MPV_LIBRARY_DIRS})
+    target_link_libraries(atsctv PRIVATE atscrx_core imgui ${MPV_LIBRARIES})
+    if(ATSCRX_AC4)
+      target_link_libraries(atsctv PRIVATE ac4dec)
+      target_compile_definitions(atsctv PRIVATE ATSCRX_HAVE_AC4=1)
+    endif()
+    if(APPLE)
+      # room for rewriting library paths when bundling (tools/macos/build_app.sh)
+      target_link_options(atsctv PRIVATE -Wl,-headerpad_max_install_names)
+      set_target_properties(atsctv PROPERTIES
+        OUTPUT_NAME "ATSC TV"
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/app/Info.plist.in
+        MACOSX_BUNDLE_BUNDLE_NAME "ATSC TV"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "org.atscrx.atsctv"
+        MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+        MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+    endif()
+    install(TARGETS atsctv RUNTIME DESTINATION bin BUNDLE DESTINATION /Applications)
+    message(STATUS "ATSC TV app: SDL2 ${SDL2_VERSION}, libmpv ${MPV_VERSION}")
+  else()
+    message(STATUS "ATSC TV app not built: needs SDL2 and libmpv (macOS: brew install sdl2 mpv)")
+  endif()
+endif()
+
+install(TARGETS atscrx RUNTIME DESTINATION bin)
+
+enable_testing()
+add_test(NAME atsc3_selftest COMMAND a3test)

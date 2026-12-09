@@ -1,0 +1,9 @@
+# build output (CMake build folders, tools/macos/build_app.sh results)
+/build/
+/build-*/
+/dist/
+
+# macOS, editors, Python
+.DS_Store
+__pycache__/
+*.pyc
